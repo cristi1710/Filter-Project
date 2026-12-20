@@ -1,94 +1,128 @@
 import numpy as np
 import matplotlib.pyplot as plt
-from mpl_toolkits.axes_grid1.inset_locator import inset_axes
-from scipy.signal import butter, freqz
+from scipy import signal
+
+from config import W_P, W_S, DELTA_P, DELTA_S, TS
 from filter_design import design_butterworth
-from filter_design.utils import compute_frequency_response, check_specs
+from filter_design.utils import (
+    compute_frequency_response, check_specs, frequency_grid, band_values,
+    tolerance_db, magnitude_db
+)
+from filter_design.plotting import draw_limits, save_figure
 
-# ── Specifications ────────────────────────────────────────────────────────────
-W_P_RAD = 1.1887107338          # passband edge in rad/sample
-W_S_RAD = 1.4985168813          # stopband edge in rad/sample
-DELTA_P = 0.0708108108          # max passband ripple (linear)
-DELTA_S = DELTA_P               # symmetric stopband attenuation
-TS      = 2.1891891892          # sampling period in seconds
 
-w_p = W_P_RAD / np.pi          # normalized [0,1] for scipy
-w_s = W_S_RAD / np.pi
+def find_fir(window, cutoff, first_order):
+    w = np.unique(np.append(frequency_grid(), [W_P, W_S, 1.0]))
 
-B, A, M = design_butterworth(w_p, w_s, DELTA_P, DELTA_S, TS)
-H_manual, w = compute_frequency_response(B, A)
+    for order in range(first_order, 201):
+        if window == "Hamming":
+            b = signal.firwin(order + 1, cutoff, window="hamming")
+        else:
+            if order % 2:
+                continue  # firls requires an odd number of taps
+            b = signal.firls(order + 1, [0, W_P, W_S, 1], [1, 1, 0, 0], fs=2)
 
-B_scipy, A_scipy = butter(M, w_p)
-_, H_scipy = freqz(B_scipy, A_scipy, worN=w)
+        _, H = signal.freqz(b, worN=w * np.pi)
+        min_pass, max_pass, max_stop = band_values(H, w, W_P, W_S)
+        if (min_pass >= 1 - DELTA_P - 1e-8
+                and max_pass <= 1 + DELTA_P + 1e-8
+                and max_stop <= DELTA_S + 1e-8):
+            return order, H, w
 
-spec_ok, val_pass, val_stop = check_specs(H_manual, w, W_P_RAD, W_S_RAD, DELTA_P, DELTA_S)
-error_norm = np.linalg.norm(np.abs(H_manual) - np.abs(H_scipy))
+    raise RuntimeError("No matching FIR found up to order 200")
 
-print(f"Filter order M        : {M}")
-print(f"Specs satisfied       : {spec_ok}")
-print(f"Min passband magnitude: {val_pass:.6f} (>= {1 - DELTA_P:.6f})")
-print(f"Max stopband magnitude: {val_stop:.6f} (<= {DELTA_S:.6f})")
-print(f"Error norm vs scipy   : {error_norm:.6e}")
 
-# ── Tolerance levels in dB ────────────────────────────────────────────────────
-TOL_UP_DB   = 20 * np.log10(1 + DELTA_P)   # +0.59 dB
-TOL_LOW_DB  = 20 * np.log10(1 - DELTA_P)   # -0.64 dB
-TOL_STOP_DB = 20 * np.log10(DELTA_S)        # -23.0 dB
+def main():
+    butterworth = design_butterworth(W_P, W_S, DELTA_P, DELTA_S, TS)
+    H, w = compute_frequency_response(butterworth)
+    M = len(butterworth[1])
+    ok, min_pass, max_pass, max_stop = check_specs(
+        butterworth, W_P, W_S, DELTA_P, DELTA_S
+    )
 
-mag_manual = np.abs(H_manual).astype(float)
-mag_scipy  = np.abs(H_scipy).astype(float)
-mag_manual_db = 20 * np.log10(mag_manual + 1e-12)
-mag_scipy_db  = 20 * np.log10(mag_scipy  + 1e-12)
+    Rp, Rs = tolerance_db(DELTA_P, DELTA_S)
+    M_ref, cutoff = signal.buttord(W_P, W_S, Rp, Rs)
+    reference = signal.butter(M_ref, cutoff, output="zpk")
+    H_ref, _ = compute_frequency_response(reference, w)
 
-w_norm = w / np.pi
+    print("Phase 1a: Butterworth")
+    print("Order:", M)
+    print("Specifications satisfied:", ok)
+    print(f"Passband: {min_pass:.6f} to {max_pass:.6f}")
+    print(f"Stopband maximum: {max_stop:.6f}")
+    print(f"Maximum difference vs SciPy: {np.max(np.abs(H - H_ref)):.3e}")
 
-fig = plt.figure(figsize=(12, 9))
-gs  = fig.add_gridspec(2, 2, height_ratios=[2, 1], hspace=0.4, wspace=0.35)
+    pseudo = design_butterworth(W_P, W_S, DELTA_P, DELTA_S, TS, scale=1)
+    H_pseudo, _ = compute_frequency_response(pseudo, w)
+    print(f"\nPhase 1b: pseudo-Tustin difference: {np.max(np.abs(H - H_pseudo)):.3e}")
 
-# ── Main magnitude plot ───────────────────────────────────────────────────────
-ax_main = fig.add_subplot(gs[0, :])
-ax_main.plot(w_norm, mag_manual_db, label=f"Manual (M={M})",          color="#1f77b4", linewidth=2)
-ax_main.plot(w_norm, mag_scipy_db,  label="scipy.butter reference",   color="#ff7f0e", linewidth=1.5, linestyle="--")
-ax_main.axvline(w_p, color="red",  linestyle="--", linewidth=1, label="ωp / ωs")
-ax_main.axvline(w_s, color="red",  linestyle="--", linewidth=1)
-ax_main.axhline(TOL_UP_DB,   color="#2ca02c", linestyle=":",  linewidth=1.2, label=f"1+Δp = {1 + DELTA_P}")
-ax_main.axhline(TOL_LOW_DB,  color="#d62728", linestyle=":",  linewidth=1.2, label=f"1−Δp = {1 - DELTA_P}")
-ax_main.axhline(TOL_STOP_DB, color="#9467bd", linestyle="-.", linewidth=1.2, label=f"Δs  = {DELTA_S}")
-ax_main.set_xlim([0, 1])
-ax_main.set_ylim([-80, 5])
-ax_main.set_xlabel("Normalized frequency (× π rad/sample)", fontsize=11)
-ax_main.set_ylabel("Magnitude (dB)", fontsize=11)
-ax_main.set_title(f"Butterworth Low-Pass Filter — Order M={M}", fontsize=13, fontweight="bold")
-ax_main.legend(fontsize=9, loc="lower left")
-ax_main.grid(True, alpha=0.4)
+    print("\nPhase 1c: sampling-period sensitivity")
+    for factor in [0.1, 0.25, 0.5, 0.75, 1.25, 1.75, 2.25, 3.0]:
+        trial = design_butterworth(W_P, W_S, DELTA_P, DELTA_S, factor * TS)
+        H_trial, _ = compute_frequency_response(trial, w)
+        print(f"Ts x {factor:4.2f}: order {len(trial[1])}, "
+              f"max error {np.max(np.abs(H - H_trial)):.3e}")
 
-# ── Zoom inset: passband detail (0 to wp) ────────────────────────────────────
-ax_zoom = fig.add_subplot(gs[1, 0])
-mask = w_norm <= (w_p + 0.05)
-ax_zoom.plot(w_norm[mask], mag_manual_db[mask], color="#1f77b4", linewidth=2)
-ax_zoom.plot(w_norm[mask], mag_scipy_db[mask],  color="#ff7f0e", linewidth=1.5, linestyle="--")
-ax_zoom.axvline(w_p, color="red",    linestyle="--", linewidth=1)
-ax_zoom.axhline(TOL_UP_DB,  color="#2ca02c", linestyle=":", linewidth=1.2)
-ax_zoom.axhline(TOL_LOW_DB, color="#d62728", linestyle=":", linewidth=1.2)
-ax_zoom.set_xlim([0, w_p + 0.05])
-ax_zoom.set_ylim([TOL_LOW_DB - 1, TOL_UP_DB + 1])
-ax_zoom.set_xlabel("Normalized frequency", fontsize=10)
-ax_zoom.set_ylabel("Magnitude (dB)", fontsize=10)
-ax_zoom.set_title("Zoom — Passband detail", fontsize=10)
-ax_zoom.grid(True, alpha=0.4)
+    print("\nPhase 1d: tolerance sensitivity (rows: passband, columns: stopband)")
+    factors = [0.5, 1.0, 1.5, 2.0]
+    orders = []
 
-# ── Phase response ────────────────────────────────────────────────────────────
-ax_phase = fig.add_subplot(gs[1, 1])
-phase_manual = np.unwrap(np.angle(H_manual))
-ax_phase.plot(w_norm, phase_manual, color="#1f77b4", linewidth=2)
-ax_phase.axvline(w_p, color="red", linestyle="--", linewidth=1, label="ωp / ωs")
-ax_phase.axvline(w_s, color="red", linestyle="--", linewidth=1)
-ax_phase.set_xlim([0, 1])
-ax_phase.set_xlabel("Normalized frequency (× π rad/sample)", fontsize=10)
-ax_phase.set_ylabel("Phase (rad)", fontsize=10)
-ax_phase.set_title("Phase Response", fontsize=10)
-ax_phase.grid(True, alpha=0.4)
+    for pass_factor in factors:
+        row = []
+        for stop_factor in factors:
+            trial = design_butterworth(
+                W_P, W_S, pass_factor * DELTA_P, stop_factor * DELTA_S, TS
+            )
+            row.append(len(trial[1]))
+        orders.append(row)
+        print(row)
 
-plt.savefig("plots/phase1_butterworth.png", dpi=150, bbox_inches="tight")
-plt.show()
-print("Plot saved to plots/phase1_butterworth.png")
+    print("\nPhase 1e: comparison with FIR")
+    M_hamming, H_hamming, w_hamming = find_fir("Hamming", cutoff, M)
+    M_lsq, H_lsq, w_lsq = find_fir("Least squares", cutoff, M)
+    print("Butterworth order:", M)
+    print("Hamming FIR order:", M_hamming)
+    print("Least-squares FIR order:", M_lsq)
+
+    fig, axes = plt.subplots(2, 2, figsize=(11, 7))
+    ax = axes[0, 0]
+    ax.plot(w, magnitude_db(H), label=f"Manual (M={M})")
+    ax.plot(w, magnitude_db(H_ref), "--", label=f"SciPy (M={M_ref})")
+    draw_limits(ax, W_P, W_S, DELTA_P, DELTA_S)
+    ax.set(title="Butterworth magnitude", ylim=(-80, 5), xlim=(0, 1))
+    ax.legend()
+
+    ax = axes[0, 1]
+    ax.plot(w, np.unwrap(np.angle(H)))
+    ax.set(title="Butterworth phase", ylabel="Phase (rad)", xlim=(0, 1))
+
+    ax = axes[1, 0]
+    ax.plot(w, magnitude_db(H), label=f"IIR M={M}")
+    ax.plot(w_hamming, magnitude_db(H_hamming), label=f"Hamming M={M_hamming}")
+    ax.plot(w_lsq, magnitude_db(H_lsq), label=f"Least squares M={M_lsq}")
+    draw_limits(ax, W_P, W_S, DELTA_P, DELTA_S)
+    ax.set(title="IIR vs FIR", ylim=(-80, 5), xlim=(0, 1))
+    ax.legend()
+
+    ax = axes[1, 1]
+    image = ax.imshow(orders, cmap="Blues", vmin=0)
+    ax.set(title="Order sensitivity", xlabel="Stopband tolerance factor",
+           ylabel="Passband tolerance factor", xticks=range(4), yticks=range(4),
+           xticklabels=factors, yticklabels=factors)
+    for i in range(4):
+        for j in range(4):
+            color = "white" if orders[i][j] >= 12 else "black"
+            ax.text(j, i, str(orders[i][j]), ha="center", va="center", color=color)
+    fig.colorbar(image, ax=ax, label="Order")
+
+    for ax in [axes[0, 0], axes[0, 1], axes[1, 0]]:
+        ax.set_xlabel("Normalized frequency (×π rad/sample)")
+        ax.grid(alpha=0.3)
+    axes[0, 0].set_ylabel("Magnitude (dB)")
+    axes[1, 0].set_ylabel("Magnitude (dB)")
+
+    save_figure(fig, "phase1_butterworth.png")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,102 +1,82 @@
+import json
+from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
-from filter_design import (
-    design_butterworth,
-    design_chebyshev1,
-    design_chebyshev2,
-    design_cauer,
-)
-from filter_design.utils import compute_frequency_response
+
+from config import W_P_CONTEST as W_P, W_S_CONTEST as W_S
+from config import DELTA_P_CONTEST as DELTA_P, DELTA_S_CONTEST as DELTA_S, TS
+from filter_design import design_butterworth, design_chebyshev1, design_chebyshev2, design_cauer
 from filter_design.cost_function import rank_filters
+from filter_design.utils import compute_frequency_response, check_specs, magnitude_db
+from filter_design.plotting import PLOT_DIR, draw_limits, save_figure
 
-# Design-contest specifications
-# Narrow transition band: w_s - w_p = 1/33 (normalized).
-# Stopband attenuation fixed at 35 dB → delta_s = 10^(-35/20).
-# Ts is inherited from the lab sampling rate used in previous phases.
-W_P       = 0.5189                       # passband edge, normalized [0,1]
-W_S       = W_P + 1.0 / 33.0            # stopband edge (narrow transition)
-DELTA_P   = 0.05                         # max passband ripple (linear)
-DELTA_S   = 10 ** (-35.0 / 20.0)        # stopband attenuation: -35 dB
-TS        = 2.1891891892                 # sampling period in seconds
 
-# Convert to rad/sample for functions that require it (0 to pi scale)
-W_P_RAD = W_P * np.pi
-W_S_RAD = W_S * np.pi
+def contest_filters():
+    args = (W_P, W_S, DELTA_P, DELTA_S, TS)
+    return {
+        "Butterworth": design_butterworth(*args),
+        "Cheby1": design_chebyshev1(*args),
+        "Cheby2": design_chebyshev2(*args),
+        "Cauer": design_cauer(*args)
+    }
 
-print("Design contest specifications:")
-print(f"  w_p     = {W_P:.4f} (normalized 0-1)")
-print(f"  w_s     = {W_S:.4f} (normalized 0-1)")
-print(f"  delta_p = {DELTA_P:.4f}")
-print(f"  delta_s = {DELTA_S:.6f} ({-20*np.log10(DELTA_S):.1f} dB attenuation)")
-print(f"  Ts      = {TS:.4f} s")
-print()
 
-B_but, A_but, M_but = design_butterworth(W_P, W_S, DELTA_P, DELTA_S, TS)
-B_c1,  A_c1,  M_c1  = design_chebyshev1(W_P, W_S, DELTA_P, DELTA_S, TS)
-B_c2,  A_c2,  M_c2  = design_chebyshev2(W_P, W_S, DELTA_P, DELTA_S, TS)
-B_cau, A_cau, M_cau = design_cauer(W_P, W_S, DELTA_P, DELTA_S, TS)
+def main():
+    filters = contest_filters()
+    ranking = rank_filters(filters, W_P, W_S)
+    reference_path = Path(__file__).resolve().parent / "reference" / "matlab_phase3.npz"
+    reference = np.load(reference_path)
 
-filters_named = {
-    "Butterworth": (B_but, A_but, M_but),
-    "Chebyshev I":  (B_c1,  A_c1,  M_c1),
-    "Chebyshev II": (B_c2,  A_c2,  M_c2),
-    "Cauer":        (B_cau, A_cau, M_cau),
-}
+    print("Phase 3: design contest")
+    print(f"{'Filter':<14} {'M':>4} {'J_ord':>8} {'J_freq':>8} {'J_phase':>8} "
+          f"{'J_stab':>8} {'J_trans':>8} {'J':>9} {'Specs':>6}")
 
-# rank_filters expects thresholds in rad/sample (0 to pi)
-ranking = rank_filters(
-    {k: (v[0], v[1]) for k, v in filters_named.items()},
-    W_P_RAD,
-    W_S_RAD,
-)
+    fig, axes = plt.subplots(2, 4, figsize=(16, 7))
+    for col, result in enumerate(ranking):
+        name = result["name"]
+        H, w = compute_frequency_response(filters[name])
+        ok, min_pass, max_pass, max_stop = check_specs(filters[name], W_P, W_S, DELTA_P, DELTA_S)
+        result["specs_satisfied"] = bool(ok)
+        result["min_pass"] = float(min_pass)
+        result["max_pass"] = float(max_pass)
+        result["max_stop"] = float(max_stop)
 
-print(f"{'Rank':<5} {'Filter':<14} {'M':<5} {'J_ord':<8} {'J_freq':<8} {'J_phase':<9} {'J_stab':<8} {'J_tran':<8} {'J':<10}")
-print("-" * 75)
-for i, r in enumerate(ranking, 1):
-    print(f"{i:<5} {r['name']:<14} {r['M']:<5} {r['J_ord']:<8.1f} {r['J_freq']:<8.1f} {r['J_phase']:<9.1f} {r['J_stab']:<8.1f} {r['J_tran']:<8.1f} {r['J']:<10.2f}")
+        ref_index = list(reference["names"]).index(name)
+        H_matlab = reference["responses"][ref_index]
+        result["matlab_max_response_error"] = float(np.max(np.abs(H - H_matlab)))
 
-ordered_names   = [r["name"] for r in ranking]
-ordered_filters = [(n, *filters_named[n]) for n in ordered_names]
+        print(f"{name:<14} {result['M']:>4} {result['J_order']:>8.1f} "
+              f"{result['J_freq']:>8.1f} {result['J_phase']:>8.1f} "
+              f"{result['J_stab']:>8.1f} {result['J_trans']:>8.1f} "
+              f"{result['J']:>9.2f} {str(ok):>6}")
 
-fig, axes = plt.subplots(2, 4, figsize=(20, 10))
-tol_up_db   = 20 * np.log10(1 + DELTA_P)
-tol_low_db  = 20 * np.log10(1 - DELTA_P)
-tol_stop_db = 20 * np.log10(DELTA_S)
+        ax = axes[0, col]
+        ax.plot(w, magnitude_db(H))
+        draw_limits(ax, W_P, W_S, DELTA_P, DELTA_S)
+        ax.set(title=f"{col + 1}. {name}\nM={result['M']}, J={result['J']:.2f}",
+               xlim=(0, 1), ylim=(-80, 5))
+        ax.grid(alpha=0.3)
 
-for col, (name, B, A, M) in enumerate(ordered_filters):
-    H, w = compute_frequency_response(B, A)
-    mag_db = 20 * np.log10(np.abs(H) + 1e-12)
-    phase  = np.unwrap(np.angle(H))
-    J_val  = ranking[col]["J"]
+        ax = axes[1, col]
+        ax.plot(w, np.unwrap(np.angle(H)))
+        ax.axvline(W_P, color="gray", linestyle="--")
+        ax.axvline(W_S, color="gray", linestyle="--")
+        ax.set(xlim=(0, 1), xlabel="Normalized frequency")
+        ax.grid(alpha=0.3)
 
-    ax_mag = axes[0, col]
-    ax_mag.plot(w / np.pi, mag_db, linewidth=1.5, color="#1f77b4")
-    ax_mag.axvline(W_P, color="g", linestyle="--", linewidth=1)
-    ax_mag.axvline(W_S, color="r", linestyle="--", linewidth=1)
-    ax_mag.axhline(tol_up_db,   color="k", linestyle=":", linewidth=0.8)
-    ax_mag.axhline(tol_low_db,  color="k", linestyle=":", linewidth=0.8)
-    ax_mag.axhline(tol_stop_db, color="b", linestyle=":", linewidth=0.8)
-    ax_mag.set_xlim([0, 1])
-    ax_mag.set_ylim([-80, 5])
-    ax_mag.set_title(f"{col + 1}. {name}\nM={M}  J={J_val:.2f}", fontsize=10)
-    ax_mag.set_xlabel("Normalized frequency")
-    if col == 0:
-        ax_mag.set_ylabel("Magnitude (dB)")
-    ax_mag.grid(True)
+    axes[0, 0].set_ylabel("Magnitude (dB)")
+    axes[1, 0].set_ylabel("Phase (rad)")
+    fig.suptitle("Design contest — frequency and phase response")
+    save_figure(fig, "phase3_design_contest.png")
 
-    ax_ph = axes[1, col]
-    ax_ph.plot(w / np.pi, phase, linewidth=1.5, color="k")
-    ax_ph.axvline(W_P, color="g", linestyle="--", linewidth=1)
-    ax_ph.axvline(W_S, color="r", linestyle="--", linewidth=1)
-    ax_ph.set_xlim([0, 1])
-    ax_ph.set_title(f"Phase {name}", fontsize=9)
-    ax_ph.set_xlabel("Normalized frequency")
-    if col == 0:
-        ax_ph.set_ylabel("Phase (rad)")
-    ax_ph.grid(True)
+    print("\nMaximum complex-response errors vs original MATLAB data:")
+    for result in ranking:
+        print(f"{result['name']}: {result['matlab_max_response_error']:.3e}")
 
-plt.suptitle("Design Contest — Filters ranked by criterion J (left = best)", fontsize=13, fontweight="bold")
-plt.tight_layout()
-plt.savefig("plots/phase3_design_contest.png", dpi=150)
-plt.show()
-print("Plot saved to plots/phase3_design_contest.png")
+    with (PLOT_DIR / "phase3_results.json").open("w") as file:
+        json.dump(ranking, file, indent=4)
+    reference.close()
+
+
+if __name__ == "__main__":
+    main()
